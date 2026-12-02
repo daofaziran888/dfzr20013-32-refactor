@@ -75,3 +75,70 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 场地进场规则（场地面审发布 · 婚车调度共用）
+
+登记必填项原先在页面（`fields.slice(0, 3)`）和 API（各服务 `REQUIRED_FIELDS`）各写一遍，
+卸车区这类“场地方临时要求”还会逼出第三处判断。重构后收拢为**一份可维护的业务定义**
+`backend/app/entry_domain.py`：
+
+- `FIELD_CATALOGS`：场地面审 / 婚车调度的字段、基线必填、规则受控字段、占位与说明；
+  `venue.py` / `transport.py` 的 `LIST_FIELDS / REQUIRED_FIELDS` 由目录派生，
+  页面通过 `GET /api/entry/definition/{module}` 读取同一份定义渲染必填标记。
+- 规则以**不可变版本**保存在 SQLite `app_state` 表：`VR-1`（旧版，不要求卸车区）
+  与 `VR-2`（`2026-12-02 14:00 +08:00` 起新受理车辆必填 `卸车区`，临时指定 `南区`）。
+  场地方更新必填区域只追加新版本（`POST /api/entry/rules`），历史登记永久保留当时版本。
+- 每次车辆登记生成受理号（`SL-YYYYMMDD-HHMM-序号`），回执 `ActionResult` 仍为
+  `{ ok, message, entry }`，并附带 `receipt`（受理号 + 当时规则版本快照）与 `rule`。
+- 时间开关可用请求头 `X-Business-Now: 2026-12-02T13:59:00+08:00` 或环境变量
+  `WORKBENCH_NOW` 拨动业务时钟（默认上海时区真实时间），用于演练 13:59 / 14:00 切换。
+
+### 13:59 旧单的两条合规出路
+
+种子数据内置剧情车 `transport` id=4、受理号 `SL-20261202-1359-01`、车号 `粤A·W5201`，
+13:59 按 VR-1 受理、状态待确认、未填卸车区。14:00 后在接待点排车确认时，
+`TransportService` 对 `排车确认` 执行 `adjudicate_transport` 规则判定：
+
+1. **续办许可（按旧规则办完）**：场地方 `POST /api/entry/permits`
+   `{ "accept_no": "SL-20261202-1359-01" }` 签发按单许可（载明 VR-1），
+   排车确认按许可版本核验，无需卸车区；
+2. **留原号补报（按新规则补齐）**：司机 `POST /api/transport/4/supplement-area`
+   `{ "area": "南区" }` 补报，原受理号与 `rule_version=VR-1` 不变，
+   随后 `POST /api/transport/4/actions {"action":"排车确认"}` 成功。
+
+未通过规则判定的排车确认返回 `ok:false` 且带 `verdict`（`can_enter / missing_fields /
+required_area / basis`），车辆状态不变；没有有效登记或规则缺口的车不能确认进场。
+司机补报接口只能写 `卸车区`，没有任何修改规则版本的路径。
+
+### 断线恢复与幂等
+
+- 登记请求可带 `idempotency_key`（页面每次打开表单生成一个）或 `accept_no`；
+  重复提交命中同一幂等键 / 受理号时返回原回执（`replay:true`），不新建车辆。
+- `GET /api/entry/acceptance/{accept_no}` 返回恢复对账：是否成功、
+  `vehicle_count` 与去重 `plate_numbers`（该受理号最后对应几个车号）、许可与判定。
+- `GET /api/entry/scenario` 一次性返回剧情车的当前判定与两条办理路径。
+
+### 相关接口
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /api/entry/definition/{module}` | 页面与 API 共用的字段/必填定义（含当前规则动态必填） |
+| `GET /api/entry/rules` / `GET /api/entry/rules/{version}` | 规则版本列表 / 查旧版原规则 |
+| `POST /api/entry/rules` | 场地方发布新版本、更新必填区域（仅场地方写口） |
+| `POST /api/entry/permits` / `GET /api/entry/permits/{accept_no}` | 签发 / 查询旧单续办许可 |
+| `POST /api/transport/{id}/supplement-area` | 司机补报卸车区（别名 `/api/entry/transport/{id}/supplement-area`） |
+| `GET /api/entry/acceptance/{accept_no}` | 受理号恢复对账（车数 / 车号 / 判定） |
+| `GET /api/entry/verdict/transport/{id}` | 只读规则判定（可带 `?as_of=`） |
+| `GET /api/entry/scenario` / `GET /api/entry/clock` | 剧情总览 / 当前业务时钟 |
+
+前端在「场地面审」页提供规则发布与续办许可面板，在「婚车调度」页提供只读规则卡、
+受理号恢复查询（打开即查剧情受理号）、行内「进场判定」「补报卸车区」与判定拦截面板；
+其余 16 个模块仍走原表单、原动作与原回执，行为不变。
+
+端到端剧情核验脚本（仅标准库，需先启动后端）：
+
+```bash
+cd backend && .venv/bin/uvicorn app.main:app --port 8000 &
+python3 /workspace/verify/e2e_scenario.py http://127.0.0.1:8000
+python3 /workspace/verify/regress_modules.py   # 18 模块服务层回归（自动临时库）
+```

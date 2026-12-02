@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import Any
 
 from app.seed import SEED_ROWS
 
@@ -19,6 +20,11 @@ class Store:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
+            # 场地进场规则版本、续办许可等跨模块业务定义使用独立 KV 表，
+            # 不进入 modules 列表，避免污染 18 个业务模块的概览统计。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
@@ -29,6 +35,23 @@ class Store:
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
+
+    def get_state(self, key: str, default: Any = None) -> Any:
+        """读取跨模块业务状态（规则版本、许可台账等 JSON 数据）。"""
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT value FROM app_state WHERE key = ?", (key,)
+            ).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def set_state(self, key: str, value: Any) -> None:
+        """写入跨模块业务状态；单次 JSON 落盘，调用方负责业务一致性。"""
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT INTO app_state(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(value, ensure_ascii=False)),
+            )
 
     @contextmanager
     def edit(self, module):
